@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+
+# Generated artifacts
+output/
+tmp/
+.cache/
+*.mp4
+*.mkv
+*.ass
+
+# Keep asset folders and optional custom overlays/SFX tracked
+!assets/music/**/.gitkeep
+!assets/overlays/.gitkeep
+!assets/overlays/*.mp4
+!assets/sfx/.gitkeep
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

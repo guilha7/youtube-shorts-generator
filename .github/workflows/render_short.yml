@@ -1,0 +1,192 @@
+name: Render YouTube Short
+
+on:
+  repository_dispatch:
+    types: [render_short]
+  workflow_dispatch:
+    inputs:
+      payload_json:
+        description: "JSON estruturado do Short (deixe vazio para testar com sample_payload.json)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: render-short-latest-release
+  cancel-in-progress: false
+
+jobs:
+  render-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Instalar FFmpeg e fontes DejaVu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core fontconfig
+          fc-cache -f
+          ffmpeg -version | head -n 2
+
+      - name: Instalar dependências Python
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Cache de modelos HuggingFace / faster-whisper
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: ${{ runner.os }}-hf-faster-whisper-${{ vars.WHISPER_MODEL || 'base' }}-v1
+          restore-keys: |
+            ${{ runner.os }}-hf-faster-whisper-
+
+      - name: Renderizar vídeo YouTube Short
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CLIENT_PAYLOAD: ${{ toJson(github.event.client_payload) }}
+          MANUAL_PAYLOAD: ${{ inputs.payload_json }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TTS_PROVIDER: ${{ vars.TTS_PROVIDER || '' }}
+          GEMINI_TTS_VOICE: ${{ vars.GEMINI_TTS_VOICE || 'Puck' }}
+          GEMINI_TTS_MODEL: ${{ vars.GEMINI_TTS_MODEL || 'gemini-2.5-flash-preview-tts' }}
+          TTS_VOICE: ${{ vars.TTS_VOICE || 'en-US-AndrewMultilingualNeural' }}
+          TTS_RATE: ${{ vars.TTS_RATE || '+5%' }}
+          WHISPER_MODEL: ${{ vars.WHISPER_MODEL || 'base' }}
+          WHISPER_LANGUAGE: ${{ vars.WHISPER_LANGUAGE || 'en' }}
+          POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+          POLLINATIONS_MODEL: ${{ vars.POLLINATIONS_MODEL || 'flux' }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "repository_dispatch" ]; then
+            echo "Evento repository_dispatch detetado. A usar github.event.client_payload..."
+            export PAYLOAD_JSON="$CLIENT_PAYLOAD"
+            python src/render_short.py --output output/final_short.mp4 --metadata output/metadata.json
+          elif [ -n "${MANUAL_PAYLOAD// }" ]; then
+            echo "Evento workflow_dispatch com payload manual."
+            export PAYLOAD_JSON="$MANUAL_PAYLOAD"
+            python src/render_short.py --output output/final_short.mp4 --metadata output/metadata.json
+          else
+            echo "Evento workflow_dispatch sem payload manual. A executar teste com sample_payload.json..."
+            python src/render_short.py --test --output output/final_short.mp4 --metadata output/metadata.json
+          fi
+
+      - name: Publicar/substituir asset na Release fixa (latest-short)
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          TAG="latest-short"
+          ASSET_NAME="final_short.mp4"
+          ASSET_PATH="output/final_short.mp4"
+
+          if [ ! -f "$ASSET_PATH" ]; then
+            echo "::error::Ficheiro de vídeo não encontrado em $ASSET_PATH"
+            exit 1
+          fi
+
+          TIMESTAMP=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release '$TAG' existente encontrada. A apagar assets antigos..."
+            OLD_ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+            if [ -n "$OLD_ASSETS" ]; then
+              while IFS= read -r asset; do
+                if [ -n "$asset" ]; then
+                  echo "A remover asset antigo: $asset"
+                  gh release delete-asset "$TAG" "$asset" --yes
+                fi
+              done <<< "$OLD_ASSETS"
+            fi
+
+            echo "A carregar novo asset '$ASSET_NAME'..."
+            gh release upload "$TAG" "$ASSET_PATH"
+            gh release edit "$TAG" \
+              --title "Latest YouTube Short" \
+              --notes "Último Short gerado automaticamente em $TIMESTAMP"
+          else
+            echo "Release '$TAG' ainda não existe. A criar nova release..."
+            gh release create "$TAG" "$ASSET_PATH" \
+              --target "$COMMIT_SHA" \
+              --title "Latest YouTube Short" \
+              --notes "Último Short gerado automaticamente em $TIMESTAMP"
+          fi
+
+          VIDEO_URL=$(gh release view "$TAG" --json assets --jq ".assets[] | select(.name == \"$ASSET_NAME\") | .url")
+          if [ -z "$VIDEO_URL" ]; then
+            VIDEO_URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET_NAME}"
+          fi
+
+          echo "Asset publicado em: $VIDEO_URL"
+          echo "video_url=$VIDEO_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Notificar webhook Make.com (com retry de 3 tentativas)
+        env:
+          MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL }}
+          VIDEO_URL: ${{ steps.release.outputs.video_url }}
+        run: |
+          python - <<'EOF'
+          import json
+          import os
+          import sys
+          import time
+          from pathlib import Path
+          import requests
+
+          webhook_url = os.environ.get("MAKE_WEBHOOK_URL", "").strip()
+          if not webhook_url:
+              print("::warning::Secret MAKE_WEBHOOK_URL não configurado. A saltar notificação webhook.")
+              sys.exit(0)
+
+          metadata_path = Path("output/metadata.json")
+          if not metadata_path.is_file():
+              print("::error::Ficheiro output/metadata.json não encontrado.", file=sys.stderr)
+              sys.exit(1)
+
+          metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+          payload = {
+              "video_url": os.environ["VIDEO_URL"],
+              "titulo": metadata["titulo"],
+              "descricao": metadata["descricao"],
+              "musica_mood": metadata["musica_mood"],
+              "duracao_segundos": metadata["duracao_segundos"],
+          }
+
+          max_attempts = 3
+          for attempt in range(1, max_attempts + 1):
+              try:
+                  print(f"A enviar webhook para Make.com (tentativa {attempt}/{max_attempts})...")
+                  resp = requests.post(
+                      webhook_url,
+                      json=payload,
+                      timeout=30,
+                      headers={"User-Agent": "GitHubActions-ShortRenderer/1.0"},
+                  )
+                  resp.raise_for_status()
+                  print(f"Webhook enviado com sucesso! HTTP {resp.status_code}")
+                  sys.exit(0)
+              except Exception as exc:
+                  print(f"Erro no envio do webhook (tentativa {attempt}/{max_attempts}): {exc}", file=sys.stderr)
+                  if attempt < max_attempts:
+                      wait_seconds = 2 ** attempt
+                      print(f"A aguardar {wait_seconds}s antes de tentar novamente...")
+                      time.sleep(wait_seconds)
+
+          print("::error::Falha ao enviar notificação para MAKE_WEBHOOK_URL após 3 tentativas.", file=sys.stderr)
+          sys.exit(1)
+          EOF
