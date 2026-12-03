@@ -1,0 +1,71 @@
+{ "titulo": "Kiko Fell for a Squirrel's Sneakiest Trick! #Shorts", "descricao":
+"Squirrels actually stage fake burials called deceptive caching whenever they
+spot someone watching.\nWatch how one clever squirrel completely outsmarts Kiko
+in the autumn woods! #NatureFacts #Animals #Animation", "musica_mood": "alegre",
+"ingredientes_episodio": { "personagem_ou_objeto_ref": "Full-body 3D character
+reference of a cheeky, expressive eastern gray squirrel with soft warm
+brown-gray fur, creamy white belly, big fluffy curled tail, bright mischievous
+dark eyes, and rosy cheeks, standing upright holding one large glossy
+golden-brown oak acorn between its tiny paws, clean solid neutral light gray
+studio background, soft even studio lighting, Pixar and Disney 3D CGI animated
+movie style, stylized appealing proportions, ultra-clean render, no text, no
+watermarks.", "cenario_ref": "Wide establishing shot of a sunlit golden autumn
+oak forest clearing, completely empty with no animals or characters, warm
+dappled afternoon sunlight filtering through vibrant amber and russet oak
+leaves, a prominent mossy oak tree trunk in the foreground beside a patch of
+soft dark soil and scattered crisp fallen leaves, rich cinematic color palette
+of warm golds, earthy browns, and lush moss green, Pixar and Disney 3D CGI
+animated movie style, vertical 9:16 composition, no characters, no text, no
+watermarks." }, "cenas": [ { "ordem": 1, "fala": "Kiko thinks he just caught
+this squirrel hiding the biggest golden acorn in the entire forest.",
+"ingredientes_usar": [ "Kiko", "personagem_ou_objeto_ref", "cenario_ref" ],
+"video_prompt": "Gentle side-tracking dolly-in shot from behind the mossy oak
+tree trunk in the sunlit autumn clearing. Kiko peeks eagerly around the bark
+with wide curious amber eyes and perked ears, quietly spying on the squirrel a
+few feet away as the squirrel crouches dramatically over a small freshly dug
+hole in the dark soil, clutching a large glossy golden acorn between its paws.
+Pixar and Disney 3D CGI animated movie style, vertical 9:16, smooth cinematic
+motion, rich natural ambient foley sounds only, NO spoken dialogue, NO human
+voices, NO background music, no text, no watermarks." }, { "ordem": 2, "fala":
+"The squirrel notices Kiko staring, dramatically pats the dirt smooth, and bolts
+straight up a tree.", "ingredientes_usar": [ "Kiko", "personagem_ou_objeto_ref",
+"cenario_ref" ], "video_prompt": "Medium tracking shot focusing on the cheeky
+squirrel by the small soil mound while Kiko watches intently from behind the oak
+trunk in the soft background. The squirrel shoots a sly sideways glance straight
+at Kiko, subtly puffs its cheeks, dramatically pats and stomps the loose dirt
+and fallen autumn leaves flat over the hole with exaggerated fast paw movements,
+then abruptly sprints away and scrambles up the oak tree trunk. Pixar and
+Disney 3D CGI animated movie style, vertical 9:16, smooth cinematic motion, rich
+natural ambient foley sounds only, NO spoken dialogue, NO human voices, NO
+background music, no text, no watermarks." }, { "ordem": 3, "fala": "Thinking
+the prize is his, Kiko dashes over and furiously digs into the freshly covered
+hole.", "ingredientes_usar": [ "Kiko", "cenario_ref" ], "video_prompt": "Dynamic
+low-angle tracking shot following Kiko as he darts excitedly out from behind the
+mossy oak tree with a triumphant smile and swishing white-tipped tail. Reaching
+the freshly patted dirt spot, Kiko drops down and furiously digs into the soft
+earth with both front paws, kicking tiny clumps of soil and golden autumn leaves
+flying playfully into the air behind him. Pixar and Disney 3D CGI animated movie
+style, vertical 9:16, smooth cinematic motion, rich natural ambient foley sounds
+only, NO spoken dialogue, NO human voices, NO background music, no text, no
+watermarks." }, { "ordem": 4, "fala": "It is totally empty! Real squirrels use
+deceptive caching, staging fake burials whenever spies are watching.",
+"ingredientes_usar": [ "Kiko", "cenario_ref" ], "video_prompt": "Slow dramatic
+dolly-in close-up on Kiko crouched beside the freshly excavated hole with a cute
+smudge of dirt on his nose. His excited expression abruptly freezes into
+bewildered shock as he leans forward, peers intently into the completely empty
+dirt pit, tilts his head sharply to one side, and blinks twice in utter
+disbelief. Pixar and Disney 3D CGI animated movie style, vertical 9:16, smooth
+cinematic motion, rich natural ambient foley sounds only, NO spoken dialogue, NO
+human voices, NO background music, no text, no watermarks." }, { "ordem": 5,
+"fala": "Above Kiko, the smug squirrel pops the real acorn right out of its
+mouth. Totally outsmarted!", "ingredientes_usar": [ "Kiko",
+"personagem_ou_objeto_ref", "cenario_ref" ], "video_prompt": "Low-angle vertical
+push-in shot framing Kiko at the bottom of the autumn clearing gazing upward
+with wide stunned amber eyes and dirt on his nose, while directly above him on a
+low mossy oak branch perches the smug squirrel. Making cheeky eye contact down
+at Kiko with a mischievous grin, the squirrel squeezes its puffed cheeks with
+both tiny paws and pops the intact glossy golden acorn right out of its mouth,
+holding it proudly as Kiko's ears droop in hilarious defeat. Pixar and Disney 3D
+CGI animated movie style, vertical 9:16, smooth cinematic motion, rich natural
+ambient foley sounds only, NO spoken dialogue, NO human voices, NO background
+music, no text, no watermarks." } ] }
