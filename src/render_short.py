@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """Gerador automático de vídeos YouTube Shorts (1080x1920, <58s) a partir de JSON.
 
-Pipeline:
+Suporta dois modos automáticos:
+- Modo Flow / Veo 3.1 (--clips-dir com clips .mp4/.mov/.mkv/.webm, com suporte híbrido a imagens):
+  normaliza cada clip (1080x1920, 30fps), ajusta a duração à narração com setpts/trim/tpad,
+  mistura o áudio ambiente nativo do Veo (highpass + fade anti-clique) e preserva as cores/luz originais.
+- Modo Imagem (Pollinations.ai, quando --clips-dir não contém vídeos):
+  gera imagens 1080x1920 coerentes (model=flux), aplica Ken Burns 3x, partículas douradas e grading.
+
+Pipeline comum em ambos os modos:
 1. Carrega .env (python-dotenv) e valida o payload JSON (--input, --test ou env PAYLOAD_JSON).
 2. Gera a narração COMPLETA da história num ÚNICO pedido (Gemini TTS EN-US com direção vocal ou
-   fallback completo para Edge-TTS en-US-AndrewMultilingualNeural, rate="+5%") — zero trocas de voz a meio.
-3. Aplica silenceremove leve apenas no início e fim do áudio único e corre faster-whisper (base, cpu, int8)
-   para obter timestamps exatos de cada palavra e alinhar os cortes exatos entre cenas + karaoke .ass.
-4. Gera imagens verticais (1080x1920) via Pollinations.ai (model=flux por defeito, seed coerente,
-   pausa de 2s, retry/Retry-After, cache local indexada com o modelo e validação Pillow).
-5. Renderiza cada cena com Ken Burns suave (upscaling 3x -> zoompan), junta com xfade (0.25s)
-   exatamente nos limites das frases, aplica partículas animadas (screen), grading cinematográfico,
-   SFX whoosh nas transições, música de fundo (volume=0.14 + fade-out 2s) e legendas karaoke (.ass).
+   fallback integral Edge-TTS en-US-AndrewMultilingualNeural, rate="+5%") — zero trocas de voz a meio.
+3. Aplica silenceremove leve no início/fim do áudio único e corre faster-whisper (base, cpu, int8)
+   para alinhar os cortes exatos entre cenas e os tempos palavra a palavra das legendas karaoke (.ass).
+4. Monta as cenas com transições xfade (0.25s), mistura até 4 camadas de áudio limpas
+   (narração 1.0, ambiente Veo 0.22, música Mixkit 0.12 + fade-out 2s, SFX whoosh 0.14) com alimiter,
+   queima legendas karaoke (.ass) e garante duração <58s (acelera para 55s se ultrapassar 56s).
 """
 
 from __future__ import annotations
@@ -49,6 +54,7 @@ from PIL import Image, ImageChops, ImageOps
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SAMPLE_PAYLOAD = PROJECT_ROOT / "sample_payload.json"
+DEFAULT_CLIPS_DIR = PROJECT_ROOT / "input_clips"
 DEFAULT_MUSIC_DIR = PROJECT_ROOT / "assets" / "music"
 DEFAULT_OVERLAYS_DIR = PROJECT_ROOT / "assets" / "overlays"
 DEFAULT_SFX_DIR = PROJECT_ROOT / "assets" / "sfx"
@@ -58,6 +64,8 @@ DEFAULT_CACHE_DIR = PROJECT_ROOT / ".cache" / "images"
 DEFAULT_OVERLAY_CACHE_DIR = PROJECT_ROOT / ".cache" / "overlays"
 
 KNOWN_MOODS = ("alegre", "misterioso", "calmo", "aventura")
+VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".mkv", ".webm"})
+IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 
 # Vídeo / Áudio
 VIDEO_WIDTH = 1080
@@ -65,6 +73,14 @@ VIDEO_HEIGHT = 1920
 UPSCALE_WIDTH = VIDEO_WIDTH * 3    # 3240px (evita tremuras no zoompan)
 UPSCALE_HEIGHT = VIDEO_HEIGHT * 3  # 5760px
 VIDEO_FPS = 30
+
+# Ajuste de duração para clips Veo 3.1 / Google Flow
+VEO_MAX_SPEEDUP = 1.25  # acelera suavemente até 1.25x se clip for até 25% mais longo
+VEO_MIN_SPEED = 0.78    # desacelera suavemente até 0.78x (~28% mais longo) antes de tpad
+
+# Ken Burns
+DEFAULT_IMAGE_MAX_ZOOM = 1.12
+HYBRID_IMAGE_MAX_ZOOM = 1.22  # zoom dinâmico para imagens misturadas no Modo Flow/Vídeo
 
 # Transições xfade entre cenas
 XFADE_DURATION = 0.25
@@ -115,17 +131,18 @@ IMAGE_SERVER_ERROR_MAX_RETRIES = 6
 IMAGE_RATE_LIMIT_MAX_WAITS = 12
 IMAGE_MIN_BYTES = 10 * 1024  # > 10KB
 
-# Overlays, SFX e Música de fundo
+# Overlays, SFX, Ambiente Veo e Música de fundo (mistura de 4 camadas)
 CUSTOM_OVERLAY_OPACITY = 0.25
 GENERATED_PARTICLES_OPACITY = 0.28
 PARTICLES_LOOP_SECONDS = 6
 PARTICLES_COUNT = 30
 
-SFX_WHOOSH_VOLUME = 0.16
-SFX_WHOOSH_DURATION = 0.30
-
-BGM_VOLUME = 0.14
+DEFAULT_CLIP_AUDIO_VOLUME = 0.22
+CLIP_AUDIO_FADE_SECONDS = 0.15
+BGM_VOLUME = 0.12
 BGM_FADEOUT_SECONDS = 2.0
+SFX_WHOOSH_VOLUME = 0.14
+SFX_WHOOSH_DURATION = 0.30
 
 # Legendas Karaoke (.ass)
 DEFAULT_SUBTITLE_FONT = "DejaVu Sans"
@@ -152,14 +169,16 @@ LOGGER = logging.getLogger("render_short")
 # ---------------------------------------------------------------------------
 
 class PayloadValidationError(ValueError):
-    """Erro lançado quando o JSON de entrada não cumpre o esquema esperado."""
+    """Erro lançado quando o JSON de entrada ou os clips locais não cumprem o esperado."""
 
 
 @dataclass(frozen=True)
 class SceneInput:
     index: int
     narracao: str
-    prompt_imagem: str
+    prompt_imagem: str = ""
+    video_prompt: str = ""
+    ingredientes_usar: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -169,6 +188,7 @@ class ShortPayload:
     musica_mood: str
     cenas: list[SceneInput]
     base_seed: int
+    ingredientes_episodio: list[Any] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -194,8 +214,10 @@ class RenderedSceneAssets:
     frame_count: int
     clip_duration: float
     timeline_offset: float
-    image_path: Path
+    source_media_path: Path
+    is_video_source: bool = False
     clip_path: Path | None = None
+    ambient_audio_path: Path | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -251,6 +273,43 @@ def run_subprocess(
     return result
 
 
+def parse_optional_bool_env(var_name: str) -> bool | None:
+    """Interpreta variável booleana opcional (true/1/yes vs false/0/no), ou None se vazia."""
+    raw = os.environ.get(var_name)
+    if raw is None or not raw.strip():
+        return None
+    cleaned = raw.strip().lower()
+    if cleaned in ("1", "true", "yes", "on", "sim"):
+        return True
+    if cleaned in ("0", "false", "no", "off", "nao", "não"):
+        return False
+    LOGGER.warning("Valor booleano desconhecido em %s=%r. A usar valor por defeito.", var_name, raw)
+    return None
+
+
+def parse_float_env(var_name: str, default: float, *, min_val: float = 0.0, max_val: float = 2.0) -> float:
+    """Lê um float de variável de ambiente com validação segura."""
+    raw = os.environ.get(var_name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw.strip())
+        if min_val <= val <= max_val:
+            return val
+        LOGGER.warning(
+            "Valor fora dos limites em %s=%r (esperado [%.2f, %.2f]). A usar %.2f.",
+            var_name,
+            raw,
+            min_val,
+            max_val,
+            default,
+        )
+        return default
+    except ValueError:
+        LOGGER.warning("Valor numérico inválido em %s=%r. A usar %.2f.", var_name, raw, default)
+        return default
+
+
 def resolve_tts_provider(raw_provider: str | None, gemini_api_key: str | None) -> str:
     """Resolve o provedor TTS: default 'gemini' se GEMINI_API_KEY existir, senão 'edge'."""
     cleaned = (raw_provider or "").strip().lower()
@@ -268,6 +327,50 @@ def resolve_tts_provider(raw_provider: str | None, gemini_api_key: str | None) -
         )
         return "edge"
     return cleaned
+
+
+# ---------------------------------------------------------------------------
+# Descoberta de Clips Locais (Modo Google Flow / Veo 3.1 + Híbrido)
+# ---------------------------------------------------------------------------
+
+def natural_sort_key(path: Path) -> list[tuple[int, int | str]]:
+    """Ordenação natural de nomes de ficheiro: 1.mp4, 2.mp4, 10.mp4, scene_01.mp4..."""
+    tokens = re.split(r"(\d+)", path.name.lower())
+    key: list[tuple[int, int | str]] = []
+    for tok in tokens:
+        if not tok:
+            continue
+        if tok.isdigit():
+            key.append((0, int(tok)))
+        else:
+            key.append((1, tok))
+    return key
+
+
+def discover_local_clips(clips_dir: Path | None) -> tuple[bool, list[Path]]:
+    """Deteta automaticamente o Modo Flow/Vídeo caso --clips-dir contenha ficheiros de vídeo.
+
+    Devolve (is_video_mode, media_files_sorted_naturally).
+    No Modo Flow/Vídeo, aceita mistura híbrida de vídeos (.mp4/.mov/.mkv/.webm) e imagens (.png/.jpg/.jpeg/.webp).
+    """
+    if clips_dir is None or not clips_dir.is_dir():
+        return False, []
+
+    supported = VIDEO_EXTENSIONS | IMAGE_EXTENSIONS
+    media_files = sorted(
+        (
+            p
+            for p in clips_dir.iterdir()
+            if p.is_file()
+            and not p.name.startswith(".")
+            and p.suffix.lower() in supported
+        ),
+        key=natural_sort_key,
+    )
+    has_video = any(p.suffix.lower() in VIDEO_EXTENSIONS for p in media_files)
+    if not has_video:
+        return False, []
+    return True, media_files
 
 
 # ---------------------------------------------------------------------------
@@ -291,8 +394,8 @@ def compute_base_seed(titulo: str, explicit_seed: Any = None) -> int:
     return (int(digest[:8], 16) % 900_000) + 100_000
 
 
-def validate_payload(raw_data: Any) -> ShortPayload:
-    """Valida rigorosamente o JSON de entrada e devolve um ShortPayload tipado."""
+def validate_payload(raw_data: Any, *, require_image_prompt: bool = True) -> ShortPayload:
+    """Valida rigorosamente o JSON de entrada, suportando campos Flow/Veo e Modo Imagem."""
     if not isinstance(raw_data, dict):
         raise PayloadValidationError(
             f"O payload JSON tem de ser um objeto (dict), mas foi recebido: {type(raw_data).__name__}."
@@ -325,6 +428,11 @@ def validate_payload(raw_data: Any) -> ShortPayload:
                     f"O campo 'musica_mood' contém caracteres inválidos para nome de pasta: {musica_mood_raw!r}."
                 )
 
+    ingredientes_episodio_raw = raw_data.get("ingredientes_episodio")
+    ingredientes_episodio: list[Any] = (
+        ingredientes_episodio_raw if isinstance(ingredientes_episodio_raw, list) else []
+    )
+
     cenas_raw = raw_data.get("cenas")
     parsed_cenas: list[SceneInput] = []
     if "cenas" in raw_data:
@@ -345,25 +453,46 @@ def validate_payload(raw_data: Any) -> ShortPayload:
                         f"Cena #{scene_num}: falta o campo obrigatório 'narracao' (string não vazia)."
                     )
 
-                prompt_imagem = item.get("prompt_imagem")
-                if prompt_imagem is None:
-                    prompt_imagem = item.get("image_prompt") or item.get("prompt")
-                if not isinstance(prompt_imagem, str) or not prompt_imagem.strip():
+                raw_video_prompt = item.get("video_prompt")
+                video_prompt = (
+                    " ".join(raw_video_prompt.split())
+                    if isinstance(raw_video_prompt, str) and raw_video_prompt.strip()
+                    else ""
+                )
+
+                raw_img_prompt = (
+                    item.get("prompt_imagem")
+                    or item.get("image_prompt")
+                    or item.get("prompt")
+                    or video_prompt
+                )
+                prompt_imagem = (
+                    " ".join(raw_img_prompt.split())
+                    if isinstance(raw_img_prompt, str) and raw_img_prompt.strip()
+                    else ""
+                )
+
+                if require_image_prompt and not prompt_imagem:
                     errors.append(
-                        f"Cena #{scene_num}: falta o campo obrigatório 'prompt_imagem' (string não vazia)."
+                        f"Cena #{scene_num}: falta o campo obrigatório 'prompt_imagem' (ou 'video_prompt') "
+                        "para gerar imagem via Pollinations.ai."
                     )
 
-                if (
-                    isinstance(narracao, str)
-                    and narracao.strip()
-                    and isinstance(prompt_imagem, str)
-                    and prompt_imagem.strip()
+                raw_ing = item.get("ingredientes_usar")
+                ingredientes_usar = (
+                    [str(x) for x in raw_ing] if isinstance(raw_ing, list) else []
+                )
+
+                if isinstance(narracao, str) and narracao.strip() and (
+                    not require_image_prompt or bool(prompt_imagem)
                 ):
                     parsed_cenas.append(
                         SceneInput(
                             index=idx,
                             narracao=" ".join(narracao.split()),
-                            prompt_imagem=" ".join(prompt_imagem.split()),
+                            prompt_imagem=prompt_imagem,
+                            video_prompt=video_prompt,
+                            ingredientes_usar=ingredientes_usar,
                         )
                     )
 
@@ -387,10 +516,16 @@ def validate_payload(raw_data: Any) -> ShortPayload:
         musica_mood=musica_mood,
         cenas=parsed_cenas,
         base_seed=base_seed,
+        ingredientes_episodio=ingredientes_episodio,
     )
 
 
-def load_payload(input_path: Path | None, test_mode: bool) -> ShortPayload:
+def load_payload(
+    input_path: Path | None,
+    test_mode: bool,
+    *,
+    require_image_prompt: bool = True,
+) -> ShortPayload:
     """Lê o JSON a partir de --input, --test (sample_payload.json) ou env PAYLOAD_JSON."""
     raw_text: str
     source_desc: str
@@ -425,7 +560,7 @@ def load_payload(input_path: Path | None, test_mode: bool) -> ShortPayload:
         ) from exc
 
     LOGGER.info("Payload carregado a partir de %s.", source_desc)
-    return validate_payload(parsed_json)
+    return validate_payload(parsed_json, require_image_prompt=require_image_prompt)
 
 
 # ---------------------------------------------------------------------------
@@ -460,6 +595,26 @@ def measure_media_duration(media_path: Path) -> float:
             f"Duração inválida medida para '{media_path}': {duration:.4f}s."
         )
     return duration
+
+
+def media_has_audio_stream(media_path: Path) -> bool:
+    """Verifica com ffprobe se um ficheiro de vídeo contém pelo menos um stream de áudio."""
+    result = run_subprocess(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+            str(media_path),
+        ],
+        description=f"ffprobe áudio ({media_path.name})",
+    )
+    return bool(result.stdout.strip())
 
 
 def _parse_pcm_sample_rate(mime_type: str) -> int:
@@ -650,7 +805,6 @@ def synthesize_gemini_tts_full_story(
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             raw_wav_path.unlink(missing_ok=True)
-            # Se já esgotou a tentativa de 429, falha imediatamente para ativar fallback completo Edge-TTS
             if retried_429 and ("429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc)):
                 break
 
@@ -1042,13 +1196,7 @@ def align_detected_words_to_scenes(
     detected_words: list[WordTiming],
     total_duration: float,
 ) -> tuple[list[list[WordTiming]], list[float]]:
-    """Alinha palavras detetadas (Whisper / WordBoundary) às palavras conhecidas de cada cena.
-
-    Usa difflib.SequenceMatcher com fallback proporcional seguro para palavras divergentes.
-    Devolve:
-      - scene_word_timings: lista (por cena) de WordTiming alinhados com a pontuação original
-      - scene_cut_points: lista de N-1 timestamps exatos de corte entre cenas consecutivas
-    """
+    """Alinha palavras detetadas (Whisper / WordBoundary) às palavras conhecidas de cada cena."""
     scene_word_lists = [scene.narracao.split() for scene in cenas]
     scene_spans: list[tuple[int, int]] = []
     expected_words: list[str] = []
@@ -1081,8 +1229,6 @@ def align_detected_words_to_scenes(
                     )
                     anchored_count += 1
             elif tag == "replace" and (j2 > j1) and (i2 > i1):
-                # Mesmo que o Whisper soletre um nome próprio diferente (ex.: "Kiko" -> "Keeko"),
-                # a janela acústica [j1..j2-1] corresponde exatamente às palavras esperadas [i1..i2-1].
                 if (i2 - i1) == (j2 - j1):
                     for offset in range(i2 - i1):
                         dw = detected_words[j1 + offset]
@@ -1100,7 +1246,6 @@ def align_detected_words_to_scenes(
                         aligned[i1 + offset] = wt
                         anchored_count += 1
 
-    # Fallback proporcional completo caso o alinhamento acústico tenha cobertura insuficiente
     if anchored_count < max(1, int(total_expected * 0.35)):
         LOGGER.warning(
             "Alinhamento acústico teve baixa cobertura (%d/%d palavras). "
@@ -1112,7 +1257,6 @@ def align_detected_words_to_scenes(
         trail = min(SILENCE_TRAIL_BREATH_SECONDS, total_duration * 0.08)
         all_timings = _distribute_words_in_window(expected_words, lead, max(lead + 0.5, total_duration - trail))
     else:
-        # Interpola lacunas ('delete') proporcionalmente entre os vizinhos ancorados
         all_timings: list[WordTiming] = []
         idx = 0
         while idx < total_expected:
@@ -1136,7 +1280,6 @@ def align_detected_words_to_scenes(
                 _distribute_words_in_window(expected_words[gap_start:gap_end], prev_end, next_start)
             )
 
-    # Garante monotonicidade estrita dentro de [0, total_duration]
     cleaned_timings: list[WordTiming] = []
     prev_t = 0.0
     for wt in all_timings:
@@ -1145,7 +1288,6 @@ def align_detected_words_to_scenes(
         cleaned_timings.append(WordTiming(text=wt.text, start=st, end=en))
         prev_t = st
 
-    # Separa por cena e calcula o ponto de corte exato no meio da pausa entre cenas consecutivas
     scene_word_timings: list[list[WordTiming]] = [
         cleaned_timings[s:e] for s, e in scene_spans
     ]
@@ -1167,13 +1309,7 @@ def compute_xfade_scene_layout_from_cuts(
     num_scenes: int,
     transition_duration: float = XFADE_DURATION,
 ) -> list[tuple[int, float, float]]:
-    """Calcula (frame_count, clip_duration, timeline_offset) por cena a partir dos cortes exatos.
-
-    Centra cada transição xfade (0.25s) no corte entre frases (offset_i = cut_i - 0.125s),
-    garantindo que:
-      - O vídeo final após xfade tem duração >= total_audio_duration (diferença <= 1 frame).
-      - Cada transição xfade ocorre exatamente na pausa natural entre cenas sem cortes abruptos.
-    """
+    """Calcula (frame_count, clip_duration, timeline_offset) por cena a partir dos cortes exatos."""
     if num_scenes <= 0:
         return []
     if num_scenes == 1:
@@ -1182,7 +1318,6 @@ def compute_xfade_scene_layout_from_cuts(
 
     min_span = max(0.55, transition_duration + 0.25)
 
-    # Alvos ideais de início de cada xfade (centrados na pausa cut_i)
     target_offsets: list[float] = [0.0]
     for idx, cut_t in enumerate(scene_cut_points):
         remaining_after = num_scenes - 1 - idx
@@ -1202,7 +1337,6 @@ def compute_xfade_scene_layout_from_cuts(
         layout.append((frame_count, clip_duration, actual_offset))
         actual_offset += clip_duration - transition_duration
 
-    # Última cena cobre exatamente até ao fim do áudio completo
     last_need = max(min_span, total_audio_duration - actual_offset)
     last_frames = max(MIN_SCENE_FRAMES, math.ceil(last_need * VIDEO_FPS))
     last_clip_duration = last_frames / VIDEO_FPS
@@ -1278,6 +1412,22 @@ def validate_and_save_image(raw_bytes: bytes, output_path: Path) -> None:
         rgb_image.save(output_path, format="PNG")
 
 
+def normalize_local_image(src_image_path: Path, output_png_path: Path) -> Path:
+    """Valida e normaliza uma imagem local (PNG/JPG/WEBP) para RGB PNG limpo."""
+    output_png_path.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(src_image_path) as img_check:
+        img_check.verify()
+    with Image.open(src_image_path) as img:
+        img = ImageOps.exif_transpose(img)
+        img.load()
+        if img.width < 64 or img.height < 64:
+            raise ValueError(
+                f"Dimensões inválidas na imagem local '{src_image_path.name}': {img.width}x{img.height}."
+            )
+        img.convert("RGB").save(output_png_path, format="PNG")
+    return output_png_path
+
+
 def _get_cached_image_path(cache_dir: Path, url: str) -> Path:
     """O hash da cache deriva do URL completo (que inclui o parâmetro model=)."""
     digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
@@ -1323,7 +1473,7 @@ def download_scene_image(
             )
             return False
 
-    headers = {"User-Agent": "YouTubeShortsGenerator/3.0"}
+    headers = {"User-Agent": "YouTubeShortsGenerator/4.0"}
     if use_auth:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -1610,7 +1760,6 @@ def generate_ass_subtitles(
             for local_idx, wt in enumerate(chunk_timings):
                 abs_start = wt.start
                 if local_idx + 1 < len(chunk_timings):
-                    # Contínuo até à palavra seguinte do mesmo bloco (sem piscar)
                     abs_end = max(wt.end, chunk_timings[local_idx + 1].start)
                 else:
                     abs_end = min(next_chunk_start, max(wt.end, wt.start + 0.06))
@@ -1648,7 +1797,7 @@ def generate_ass_subtitles(
 
 
 # ---------------------------------------------------------------------------
-# 6. Overlays de Partículas, Efeitos Sonoros (Whoosh) e Música de Fundo
+# 6. Overlays de Partículas, Efeitos Sonoros (Whoosh), Ambiente Veo e Música
 # ---------------------------------------------------------------------------
 
 def _create_glow_sprite(diameter: int, core_rgb: tuple[int, int, int]) -> Image.Image:
@@ -1946,6 +2095,99 @@ def build_whoosh_sfx_track(
     return output_wav_path
 
 
+def generate_silence_wav(duration: float, output_wav_path: Path) -> Path:
+    """Gera um ficheiro WAV estéreo silencioso com duração exata para manter o grafo FFmpeg seguro."""
+    output_wav_path.parent.mkdir(parents=True, exist_ok=True)
+    run_subprocess(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo",
+            "-t",
+            f"{duration:.6f}",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            str(output_wav_path),
+        ],
+        description=f"silêncio ambiente ({output_wav_path.name})",
+    )
+    return output_wav_path
+
+
+def build_ambient_audio_track(
+    rendered_scenes: list[RenderedSceneAssets],
+    total_raw_duration: float,
+    output_wav_path: Path,
+) -> Path | None:
+    """Combina as faixas de áudio ambiente nativo dos clips Veo alinhadas a timeline_offset."""
+    ambient_entries = [
+        (item.ambient_audio_path, item.timeline_offset)
+        for item in rendered_scenes
+        if item.ambient_audio_path is not None and item.ambient_audio_path.is_file()
+    ]
+    if not ambient_entries:
+        return None
+
+    cmd: list[str] = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    for path, _ in ambient_entries:
+        cmd.extend(["-i", str(path.resolve())])
+
+    filter_parts: list[str] = []
+    delayed_labels: list[str] = []
+    for k, (_, offset_s) in enumerate(ambient_entries):
+        delay_ms = max(0, round(offset_s * 1000))
+        lbl = f"[amb{k}]"
+        delayed_labels.append(lbl)
+        if delay_ms > 0:
+            filter_parts.append(
+                f"[{k}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"adelay={delay_ms}|{delay_ms}{lbl}"
+            )
+        else:
+            filter_parts.append(
+                f"[{k}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{lbl}"
+            )
+
+    if len(delayed_labels) == 1:
+        filter_parts.append(
+            f"[amb0]apad,atrim=0:{total_raw_duration:.6f},asetpts=PTS-STARTPTS[amb_out]"
+        )
+    else:
+        filter_parts.append(
+            f"{''.join(delayed_labels)}amix=inputs={len(delayed_labels)}:duration=longest:"
+            f"dropout_transition=0:normalize=0,apad,atrim=0:{total_raw_duration:.6f},"
+            "asetpts=PTS-STARTPTS[amb_out]"
+        )
+
+    cmd.extend(
+        [
+            "-filter_complex",
+            ";".join(filter_parts),
+            "-map",
+            "[amb_out]",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            str(output_wav_path),
+        ]
+    )
+    run_subprocess(cmd, description="montagem faixa áudio ambiente Veo")
+    return output_wav_path
+
+
 def select_background_music(music_root: Path, mood: str) -> Path | None:
     """Seleciona aleatoriamente um .mp3 em assets/music/{mood}/ com fallback seguro."""
     if not music_root.is_dir():
@@ -1978,34 +2220,40 @@ def select_background_music(music_root: Path, mood: str) -> Path | None:
         return chosen
 
     LOGGER.warning(
-        "Nenhum ficheiro .mp3 encontrado em '%s'. O vídeo será renderizado apenas com narração e SFX.",
+        "Nenhum ficheiro .mp3 encontrado em '%s'. O vídeo será renderizado sem música de fundo.",
         music_root,
     )
     return None
 
 
 # ---------------------------------------------------------------------------
-# 7. Montagem FFmpeg (Ken Burns + xfade + Partículas + Cor + SFX + Música)
+# 7. Montagem FFmpeg (Veo 3.1 + Ken Burns Híbrido + xfade + 4 Camadas de Áudio)
 # ---------------------------------------------------------------------------
 
-def build_ken_burns_filter(effect: str, frame_count: int) -> str:
+def build_ken_burns_filter(
+    effect: str,
+    frame_count: int,
+    *,
+    max_zoom: float = DEFAULT_IMAGE_MAX_ZOOM,
+) -> str:
     """Constrói cadeia de filtros FFmpeg com upscaling intermédio e zoompan suave."""
     denom = max(1, frame_count)
+    delta = max(0.02, max_zoom - 1.0)
 
     if effect == "zoom_in":
-        z_expr = f"1.0+0.12*(on/{denom})"
+        z_expr = f"1.0+{delta:.4f}*(on/{denom})"
         x_expr = "iw/2-(iw/zoom/2)"
         y_expr = "ih/2-(ih/zoom/2)"
     elif effect == "zoom_out":
-        z_expr = f"1.12-0.12*(on/{denom})"
+        z_expr = f"{max_zoom:.4f}-{delta:.4f}*(on/{denom})"
         x_expr = "iw/2-(iw/zoom/2)"
         y_expr = "ih/2-(ih/zoom/2)"
     elif effect == "pan_right":
-        z_expr = "1.12"
+        z_expr = f"{max_zoom:.4f}"
         x_expr = f"(iw-iw/zoom)*(on/{denom})"
         y_expr = "ih/2-(ih/zoom/2)"
     elif effect == "pan_left":
-        z_expr = "1.12"
+        z_expr = f"{max_zoom:.4f}"
         x_expr = f"(iw-iw/zoom)*(1-on/{denom})"
         y_expr = "ih/2-(ih/zoom/2)"
     else:
@@ -2037,27 +2285,63 @@ def build_atempo_filter(speed_factor: float) -> str:
     return ",".join(parts)
 
 
-def render_scene_clip(
+def compute_veo_speed_and_pad(
+    raw_duration: float,
+    target_duration: float,
+) -> tuple[float, float, str]:
+    """Calcula fator de velocidade (setpts/atempo) e tpad para ajustar um clip Veo à narração.
+
+    - Se clip for mais longo até 25% (<= 1.25x): acelera suavemente com setpts para preservar o fim da ação.
+    - Se clip for > 25% mais longo: mantém 1.0x e corta suavemente em target_duration.
+    - Se clip for mais curto: desacelera suavemente até 0.78x (~28% mais longo); se ainda faltar tempo,
+      aplica tpad=stop_mode=clone apenas nos décimos de segundo finais em falta.
+    """
+    if raw_duration <= 0 or target_duration <= 0:
+        raise ValueError(f"Durações inválidas: raw={raw_duration}, target={target_duration}")
+
+    if abs(raw_duration - target_duration) < 0.005:
+        return 1.0, 0.0, "exato 1.00x"
+
+    ratio = raw_duration / target_duration
+    if raw_duration > target_duration:
+        if ratio <= VEO_MAX_SPEEDUP:
+            return ratio, 0.0, f"aceleração suave {ratio:.2f}x"
+        return 1.0, 0.0, f"corte suave ({raw_duration:.2f}s -> {target_duration:.2f}s)"
+
+    # Clip mais curto que target_duration
+    if ratio >= VEO_MIN_SPEED:
+        return ratio, 0.0, f"desaceleração suave {ratio:.2f}x"
+
+    stretched_duration = raw_duration / VEO_MIN_SPEED
+    pad_tail = max(0.0, target_duration - stretched_duration)
+    return VEO_MIN_SPEED, pad_tail, f"slowmo {VEO_MIN_SPEED:.2f}x + tpad {pad_tail:.2f}s"
+
+
+def render_image_scene_clip(
     assets: RenderedSceneAssets,
     clips_dir: Path,
     total_scenes: int,
+    *,
+    max_zoom: float = DEFAULT_IMAGE_MAX_ZOOM,
+    ambient_dir: Path | None = None,
 ) -> Path:
-    """Renderiza um clipe intermédio de vídeo (.mkv) com efeito Ken Burns suave (upscaling 3x)."""
+    """Renderiza um clipe intermédio (.mkv) a partir de imagem com Ken Burns suave."""
     clips_dir.mkdir(parents=True, exist_ok=True)
     effect = KEN_BURNS_CYCLE[assets.scene.index % len(KEN_BURNS_CYCLE)]
     clip_path = clips_dir / f"scene_{assets.scene.index:03d}.mkv"
 
     LOGGER.info(
-        "A renderizar cena %d/%d (efeito=%s, clipe=%.2fs, offset=%.2fs, %d frames)...",
+        "A renderizar cena %d/%d [IMAGEM] (efeito=%s, zoom_max=%.2f, clipe=%.2fs, offset=%.2fs, %d frames)...",
         assets.scene.index + 1,
         total_scenes,
         effect,
+        max_zoom,
         assets.clip_duration,
         assets.timeline_offset,
         assets.frame_count,
     )
 
-    video_filter = build_ken_burns_filter(effect, assets.frame_count)
+    video_filter = build_ken_burns_filter(effect, assets.frame_count, max_zoom=max_zoom)
     cmd = [
         "ffmpeg",
         "-y",
@@ -2065,7 +2349,7 @@ def render_scene_clip(
         "-loglevel",
         "error",
         "-i",
-        str(assets.image_path),
+        str(assets.source_media_path),
         "-vf",
         video_filter,
         "-an",
@@ -2081,8 +2365,140 @@ def render_scene_clip(
         str(VIDEO_FPS),
         str(clip_path),
     ]
-    run_subprocess(cmd, description=f"renderização cena {assets.scene.index + 1}")
+    run_subprocess(cmd, description=f"renderização imagem cena {assets.scene.index + 1}")
     assets.clip_path = clip_path
+
+    # Em Modo Híbrido (quando há clips Veo com áudio ambiente), gera silêncio da mesma duração
+    if ambient_dir is not None:
+        amb_path = ambient_dir / f"ambient_{assets.scene.index:03d}.wav"
+        assets.ambient_audio_path = generate_silence_wav(assets.clip_duration, amb_path)
+
+    return clip_path
+
+
+def render_veo_scene_clip(
+    assets: RenderedSceneAssets,
+    clips_dir: Path,
+    ambient_dir: Path,
+    total_scenes: int,
+    *,
+    clip_audio_volume: float = DEFAULT_CLIP_AUDIO_VOLUME,
+) -> Path:
+    """Normaliza clip Veo/Flow para 1080x1920 30fps ajustado à narração e extrai áudio ambiente."""
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    ambient_dir.mkdir(parents=True, exist_ok=True)
+
+    clip_path = clips_dir / f"scene_{assets.scene.index:03d}.mkv"
+    ambient_path = ambient_dir / f"ambient_{assets.scene.index:03d}.wav"
+
+    raw_duration = measure_media_duration(assets.source_media_path)
+    video_speed, pad_tail, strategy = compute_veo_speed_and_pad(raw_duration, assets.clip_duration)
+    has_audio = media_has_audio_stream(assets.source_media_path)
+
+    LOGGER.info(
+        "A preparar cena %d/%d [VÍDEO '%s'] (real=%.2fs -> alvo=%.2fs, %s, áudio nativo=%s)...",
+        assets.scene.index + 1,
+        total_scenes,
+        assets.source_media_path.name,
+        raw_duration,
+        assets.clip_duration,
+        strategy,
+        "sim" if has_audio else "não",
+    )
+
+    vf_parts = [
+        f"scale={VIDEO_WIDTH}:{VIDEO_HEIGHT}:force_original_aspect_ratio=increase:flags=lanczos",
+        f"crop={VIDEO_WIDTH}:{VIDEO_HEIGHT}",
+        "setsar=1",
+    ]
+    if abs(video_speed - 1.0) > 0.002:
+        vf_parts.append(f"setpts=PTS/{video_speed:.6f}")
+    vf_parts.append(f"fps={VIDEO_FPS}")
+    # tpad com pequena folga de segurança (+0.30s) garante frame_count exato mesmo com VFR
+    vf_parts.append(f"tpad=stop_mode=clone:stop_duration={pad_tail + 0.30:.6f}")
+    vf_parts.append(f"trim=0:{assets.clip_duration:.6f}")
+    vf_parts.append("setpts=PTS-STARTPTS")
+    vf_parts.append("format=yuv420p")
+    vf_parts.append("setsar=1")
+
+    run_subprocess(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(assets.source_media_path),
+            "-vf",
+            ",".join(vf_parts),
+            "-an",
+            "-frames:v",
+            str(assets.frame_count),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "16",
+            "-pix_fmt",
+            "yuv420p",
+            "-r",
+            str(VIDEO_FPS),
+            str(clip_path),
+        ],
+        description=f"normalização vídeo Veo cena {assets.scene.index + 1}",
+    )
+    assets.clip_path = clip_path
+
+    # Extração e ajuste sincronizado do áudio ambiente nativo do Veo 3.1 (ou silêncio se não tiver)
+    if has_audio and clip_audio_volume > 0.0:
+        af_parts = [
+            "aresample=48000",
+            "aformat=sample_fmts=fltp:channel_layouts=stereo",
+        ]
+        if abs(video_speed - 1.0) > 0.002:
+            af_parts.append(build_atempo_filter(video_speed))
+
+        fade_d = min(CLIP_AUDIO_FADE_SECONDS, assets.clip_duration / 3.0)
+        fade_out_st = max(0.0, assets.clip_duration - fade_d)
+        af_parts.extend(
+            [
+                "apad",
+                f"atrim=0:{assets.clip_duration:.6f}",
+                "asetpts=PTS-STARTPTS",
+                "highpass=f=80",
+                f"volume={clip_audio_volume:.4f}",
+                f"afade=t=in:st=0:d={fade_d:.3f}",
+                f"afade=t=out:st={fade_out_st:.6f}:d={fade_d:.3f}",
+            ]
+        )
+        run_subprocess(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(assets.source_media_path),
+                "-vn",
+                "-af",
+                ",".join(af_parts),
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-c:a",
+                "pcm_s16le",
+                str(ambient_path),
+            ],
+            description=f"áudio ambiente Veo cena {assets.scene.index + 1}",
+        )
+        assets.ambient_audio_path = ambient_path
+    else:
+        assets.ambient_audio_path = generate_silence_wav(assets.clip_duration, ambient_path)
+
     return clip_path
 
 
@@ -2090,8 +2506,9 @@ def assemble_final_short(
     rendered_scenes: list[RenderedSceneAssets],
     full_narration_path: Path,
     subtitles_path: Path,
-    overlay_path: Path,
+    overlay_path: Path | None,
     overlay_opacity: float,
+    ambient_track_path: Path | None,
     whoosh_path: Path | None,
     music_path: Path | None,
     output_video_path: Path,
@@ -2099,9 +2516,11 @@ def assemble_final_short(
     total_raw_duration: float,
     speed_factor: float,
     expected_final_duration: float,
+    enable_color_grade: bool,
+    video_mode: bool,
     work_dir: Path,
 ) -> None:
-    """Junta clips com xfade, aplica partículas, cor, áudio contínuo único, SFX whoosh, música e karaoke."""
+    """Junta clips com xfade, partículas opcionais, cor opcional, até 4 camadas de áudio e karaoke."""
     output_video_path.parent.mkdir(parents=True, exist_ok=True)
     num_scenes = len(rendered_scenes)
 
@@ -2119,17 +2538,27 @@ def assemble_final_short(
             raise RuntimeError(f"Clipe em falta para a cena #{item.scene.index + 1}.")
         cmd.extend(["-i", str(item.clip_path.resolve())])
 
-    # Input N: Áudio único contínuo da história inteira
+    # Input N: Áudio único contínuo da narração
     voice_idx = num_scenes
     cmd.extend(["-i", str(full_narration_path.resolve())])
+    next_input_idx = voice_idx + 1
 
     # Limite de duração para inputs com -stream_loop -1 (evita leitura infinita no FFmpeg)
     loop_input_cap = f"{expected_final_duration + 1.0:.3f}"
 
-    # Input N+1: Overlay de partículas em loop
-    overlay_idx = voice_idx + 1
-    cmd.extend(["-stream_loop", "-1", "-t", loop_input_cap, "-i", str(overlay_path.resolve())])
-    next_input_idx = overlay_idx + 1
+    # Input opcional: Overlay de partículas em loop
+    overlay_idx: int | None = None
+    if overlay_path is not None:
+        overlay_idx = next_input_idx
+        cmd.extend(["-stream_loop", "-1", "-t", loop_input_cap, "-i", str(overlay_path.resolve())])
+        next_input_idx += 1
+
+    # Input opcional: Faixa de áudio ambiente nativo dos clips Veo
+    ambient_idx: int | None = None
+    if ambient_track_path is not None:
+        ambient_idx = next_input_idx
+        cmd.extend(["-i", str(ambient_track_path.resolve())])
+        next_input_idx += 1
 
     # Input opcional: Faixa SFX whoosh pré-montada nos cortes exatos
     sfx_idx: int | None = None
@@ -2148,7 +2577,7 @@ def assemble_final_short(
         cmd.extend(["-i", str(sfx_track_path.resolve())])
         next_input_idx += 1
 
-    # Input opcional: Música de fundo em loop
+    # Input opcional: Música de fundo Mixkit em loop
     bgm_idx: int | None = None
     if music_path is not None:
         bgm_idx = next_input_idx
@@ -2158,7 +2587,7 @@ def assemble_final_short(
     filter_parts: list[str] = []
 
     # ------------------------------------------------------------------
-    # CADEIA DE VÍDEO: normalização -> xfade -> aceleração -> partículas -> cor -> legendas
+    # CADEIA DE VÍDEO: normalização -> xfade -> aceleração -> partículas (opc.) -> cor (opc.) -> legendas
     # ------------------------------------------------------------------
     for i in range(num_scenes):
         filter_parts.append(
@@ -2179,34 +2608,53 @@ def assemble_final_short(
             )
             prev_label = out_label
 
-    if speed_factor > 1.0:
+    if overlay_idx is not None:
+        if speed_factor > 1.0:
+            filter_parts.append(
+                f"[v_xfade]setpts=PTS/{speed_factor:.6f},fps={VIDEO_FPS},"
+                f"settb=1/{VIDEO_FPS},setpts=PTS-STARTPTS,format=gbrp[v_base_rgb]"
+            )
+        else:
+            filter_parts.append(
+                f"[v_xfade]fps={VIDEO_FPS},settb=1/{VIDEO_FPS},setpts=PTS-STARTPTS,format=gbrp[v_base_rgb]"
+            )
+
+        overlay_trim_dur = expected_final_duration + 0.5
         filter_parts.append(
-            f"[v_xfade]setpts=PTS/{speed_factor:.6f},fps={VIDEO_FPS},"
-            f"settb=1/{VIDEO_FPS},setpts=PTS-STARTPTS,format=gbrp[v_base_rgb]"
+            f"[{overlay_idx}:v]scale={VIDEO_WIDTH}:{VIDEO_HEIGHT}:force_original_aspect_ratio=increase,"
+            f"crop={VIDEO_WIDTH}:{VIDEO_HEIGHT},fps={VIDEO_FPS},settb=1/{VIDEO_FPS},setsar=1,"
+            f"trim=0:{overlay_trim_dur:.6f},setpts=PTS-STARTPTS,format=gbrp[v_ov_rgb]"
+        )
+        filter_parts.append(
+            f"[v_base_rgb][v_ov_rgb]blend=all_mode=screen:all_opacity={overlay_opacity:.2f}:shortest=1,"
+            "format=yuv420p[v_part]"
         )
     else:
-        filter_parts.append(
-            f"[v_xfade]fps={VIDEO_FPS},settb=1/{VIDEO_FPS},setpts=PTS-STARTPTS,format=gbrp[v_base_rgb]"
-        )
-
-    overlay_trim_dur = expected_final_duration + 0.5
-    filter_parts.append(
-        f"[{overlay_idx}:v]scale={VIDEO_WIDTH}:{VIDEO_HEIGHT}:force_original_aspect_ratio=increase,"
-        f"crop={VIDEO_WIDTH}:{VIDEO_HEIGHT},fps={VIDEO_FPS},settb=1/{VIDEO_FPS},setsar=1,"
-        f"trim=0:{overlay_trim_dur:.6f},setpts=PTS-STARTPTS,format=gbrp[v_ov_rgb]"
-    )
-    filter_parts.append(
-        f"[v_base_rgb][v_ov_rgb]blend=all_mode=screen:all_opacity={overlay_opacity:.2f}:shortest=1,"
-        "format=yuv420p[v_part]"
-    )
+        if speed_factor > 1.0:
+            filter_parts.append(
+                f"[v_xfade]setpts=PTS/{speed_factor:.6f},fps={VIDEO_FPS},"
+                f"settb=1/{VIDEO_FPS},setpts=PTS-STARTPTS,format=yuv420p[v_part]"
+            )
+        else:
+            filter_parts.append(
+                f"[v_xfade]fps={VIDEO_FPS},settb=1/{VIDEO_FPS},setpts=PTS-STARTPTS,format=yuv420p[v_part]"
+            )
 
     sub_filename = subtitles_path.name
-    filter_parts.append(
-        f"[v_part]eq=contrast=1.06:saturation=1.12,vignette=PI/6,ass={sub_filename},format=yuv420p[v_out]"
-    )
+    post_filters: list[str] = []
+    if enable_color_grade:
+        if video_mode:
+            post_filters.append("eq=contrast=1.04:saturation=1.06")
+            post_filters.append("vignette=PI/7")
+        else:
+            post_filters.append("eq=contrast=1.06:saturation=1.12")
+            post_filters.append("vignette=PI/6")
+    post_filters.append(f"ass={sub_filename}")
+    post_filters.append("format=yuv420p")
+    filter_parts.append(f"[v_part]{','.join(post_filters)}[v_out]")
 
     # ------------------------------------------------------------------
-    # CADEIA DE ÁUDIO: voz contínua única -> aceleração -> SFX whoosh -> BGM -> alimiter
+    # CADEIA DE ÁUDIO (até 4 camadas): Narração 1.0 + Ambiente Veo 0.22 + Música 0.12 + Whoosh 0.14
     # ------------------------------------------------------------------
     voice_prep = (
         f"[{voice_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
@@ -2222,13 +2670,23 @@ def assemble_final_short(
 
     mix_labels = ["[a_voice]"]
 
-    if sfx_idx is not None:
-        filter_parts.append(
-            f"[{sfx_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"atrim=0:{expected_final_duration:.6f},asetpts=PTS-STARTPTS[a_sfx]"
+    # Camada 2: Áudio ambiente nativo dos clips Veo (acompanha speed_factor se >56s)
+    if ambient_idx is not None:
+        amb_prep = (
+            f"[{ambient_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"apad,atrim=0:{total_raw_duration:.6f},asetpts=PTS-STARTPTS"
         )
-        mix_labels.append("[a_sfx]")
+        if speed_factor > 1.0:
+            atempo_chain = build_atempo_filter(speed_factor)
+            filter_parts.append(
+                f"{amb_prep},{atempo_chain},aresample=48000,"
+                f"atrim=0:{expected_final_duration:.6f},asetpts=PTS-STARTPTS[a_ambient]"
+            )
+        else:
+            filter_parts.append(f"{amb_prep}[a_ambient]")
+        mix_labels.append("[a_ambient]")
 
+    # Camada 3: Música de fundo Mixkit (volume=0.12 + fade-out nos últimos 2s)
     if bgm_idx is not None:
         fade_duration = min(BGM_FADEOUT_SECONDS, expected_final_duration)
         fade_start = max(0.0, expected_final_duration - fade_duration)
@@ -2238,6 +2696,14 @@ def assemble_final_short(
             f"volume={BGM_VOLUME},afade=t=out:st={fade_start:.6f}:d={fade_duration:.6f}[a_bgm]"
         )
         mix_labels.append("[a_bgm]")
+
+    # Camada 4: SFX whoosh nas transições (volume=0.14)
+    if sfx_idx is not None:
+        filter_parts.append(
+            f"[{sfx_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"atrim=0:{expected_final_duration:.6f},asetpts=PTS-STARTPTS[a_sfx]"
+        )
+        mix_labels.append("[a_sfx]")
 
     if len(mix_labels) == 1:
         filter_parts.append("[a_voice]alimiter=limit=0.95:level=disabled[a_out]")
@@ -2281,7 +2747,14 @@ def assemble_final_short(
         ]
     )
 
-    LOGGER.info("A montar vídeo final cinematográfico em %s...", output_video_path)
+    LOGGER.info(
+        "A montar vídeo final em %s (modo=%s, camadas áudio=%d, partículas=%s, color_grade=%s)...",
+        output_video_path,
+        "Flow/Veo" if video_mode else "Pollinations",
+        len(mix_labels),
+        "sim" if overlay_idx is not None else "não",
+        "sim" if enable_color_grade else "não",
+    )
     run_subprocess(cmd, cwd=work_dir, description="montagem final FFmpeg")
 
 
@@ -2295,6 +2768,8 @@ def render_short(
     output_video: Path,
     output_metadata: Path,
     music_dir: Path,
+    clips_dir: Path | None = DEFAULT_CLIPS_DIR,
+    local_clips: list[Path] | None = None,
     overlays_dir: Path = DEFAULT_OVERLAYS_DIR,
     sfx_dir: Path = DEFAULT_SFX_DIR,
     tts_provider: str = "edge",
@@ -2308,19 +2783,49 @@ def render_short(
     subtitle_font: str = DEFAULT_SUBTITLE_FONT,
     pollinations_api_key: str | None = None,
     pollinations_model: str = DEFAULT_POLLINATIONS_MODEL,
+    clip_audio_volume: float = DEFAULT_CLIP_AUDIO_VOLUME,
+    enable_particles: bool | None = None,
+    enable_color_grade: bool | None = None,
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
     overlay_cache_dir: Path | None = DEFAULT_OVERLAY_CACHE_DIR,
     keep_temp: bool = False,
 ) -> dict[str, Any]:
-    """Executa o pipeline completo e devolve os metadados do vídeo gerado."""
+    """Executa o pipeline completo (Modo Flow/Veo ou Modo Pollinations) e devolve metadados."""
     ensure_ffmpeg_available()
 
+    if local_clips is not None:
+        video_mode = any(p.suffix.lower() in VIDEO_EXTENSIONS for p in local_clips)
+        discovered_clips = list(local_clips)
+    else:
+        video_mode, discovered_clips = discover_local_clips(clips_dir)
+
+    # Validação imediata do número de clips locais antes de gastar chamadas TTS/Whisper
+    if video_mode and len(discovered_clips) != len(payload.cenas):
+        found_names = ", ".join(p.name for p in discovered_clips) or "(nenhum)"
+        raise PayloadValidationError(
+            f"Modo Flow/Vídeo ativo em '{clips_dir}': encontrados {len(discovered_clips)} ficheiros "
+            f"({found_names}), mas o JSON define {len(payload.cenas)} cenas "
+            f"(esperados {len(payload.cenas)} ficheiros)."
+        )
+
+    use_particles = (not video_mode) if enable_particles is None else enable_particles
+    use_color_grade = (not video_mode) if enable_color_grade is None else enable_color_grade
+
     LOGGER.info("=== Início da geração do Short ===")
+    LOGGER.info("Modo visual  : %s", "Flow / Veo 3.1 (clips locais)" if video_mode else f"Pollinations.ai (model={pollinations_model})")
     LOGGER.info("Título       : %s", payload.titulo)
     LOGGER.info("Mood música  : %s", payload.musica_mood)
     LOGGER.info("Total cenas  : %d", len(payload.cenas))
-    LOGGER.info("Seed base    : %d", payload.base_seed)
-    LOGGER.info("Modelo imagem: %s", pollinations_model)
+    if video_mode:
+        LOGGER.info("Clips locais : %s", ", ".join(p.name for p in discovered_clips))
+        LOGGER.info(
+            "Áudio Veo    : volume=%.2f | Partículas=%s | Color grade=%s",
+            clip_audio_volume,
+            "ativo" if use_particles else "desativado",
+            "ativo" if use_color_grade else "desativado",
+        )
+    else:
+        LOGGER.info("Seed base    : %d", payload.base_seed)
 
     temp_root = Path(tempfile.mkdtemp(prefix="yt_short_"))
     LOGGER.debug("Diretório temporário: %s", temp_root)
@@ -2376,19 +2881,31 @@ def render_short(
             transition_duration=XFADE_DURATION,
         )
 
-        # Passo 3: Gerar e validar imagens 3D consistentes via Pollinations.ai (model=flux)
-        image_paths = generate_all_images(
-            cenas=payload.cenas,
-            images_dir=temp_root / "images",
-            base_seed=payload.base_seed,
-            api_key=pollinations_api_key,
-            model=pollinations_model,
-            cache_dir=cache_dir,
-        )
+        # Passo 3: Preparar ativos visuais (clips locais Veo/Híbrido OU imagens Pollinations)
+        source_entries: list[tuple[Path, bool]] = []
+        if video_mode:
+            LOGGER.info("Modo Flow/Vídeo ativo — Pollinations.ai ignorada.")
+            hybrid_img_dir = temp_root / "images"
+            for idx, media_path in enumerate(discovered_clips):
+                if media_path.suffix.lower() in VIDEO_EXTENSIONS:
+                    source_entries.append((media_path, True))
+                else:
+                    norm_png = normalize_local_image(media_path, hybrid_img_dir / f"hybrid_{idx:03d}.png")
+                    source_entries.append((norm_png, False))
+        else:
+            image_paths = generate_all_images(
+                cenas=payload.cenas,
+                images_dir=temp_root / "images",
+                base_seed=payload.base_seed,
+                api_key=pollinations_api_key,
+                model=pollinations_model,
+                cache_dir=cache_dir,
+            )
+            source_entries = [(img_p, False) for img_p in image_paths]
 
         rendered_scenes: list[RenderedSceneAssets] = []
-        for scene, w_timings, img_path, (frames, clip_dur, offset) in zip(
-            payload.cenas, scene_word_timings, image_paths, scene_layout
+        for scene, w_timings, (media_path, is_vid), (frames, clip_dur, offset) in zip(
+            payload.cenas, scene_word_timings, source_entries, scene_layout
         ):
             rendered_scenes.append(
                 RenderedSceneAssets(
@@ -2397,13 +2914,15 @@ def render_short(
                     frame_count=frames,
                     clip_duration=clip_dur,
                     timeline_offset=offset,
-                    image_path=img_path,
+                    source_media_path=media_path,
+                    is_video_source=is_vid,
                 )
             )
             LOGGER.info(
-                "Cena %d/%d -> início=%.2fs, clipe=%.2fs (%d frames), palavras=%d",
+                "Cena %d/%d -> tipo=%s, início=%.2fs, clipe=%.2fs (%d frames), palavras=%d",
                 scene.index + 1,
                 len(payload.cenas),
+                "vídeo" if is_vid else "imagem",
                 offset,
                 clip_dur,
                 frames,
@@ -2442,12 +2961,19 @@ def render_short(
             font_name=subtitle_font,
         )
 
-        # Passo 6: Preparar overlay de partículas, SFX whoosh e música de fundo
-        overlay_path, overlay_opacity, overlay_desc = prepare_particles_overlay(
-            overlays_dir=overlays_dir,
-            work_dir=temp_root,
-            cache_dir=overlay_cache_dir,
-        )
+        # Passo 6: Preparar overlay de partículas (se ativo), SFX whoosh e música de fundo
+        overlay_path: Path | None = None
+        overlay_opacity = 0.0
+        overlay_desc: str | None = None
+        if use_particles:
+            overlay_path, overlay_opacity, overlay_desc = prepare_particles_overlay(
+                overlays_dir=overlays_dir,
+                work_dir=temp_root,
+                cache_dir=overlay_cache_dir,
+            )
+        else:
+            LOGGER.info("Overlay de partículas desativado (usa --particles ou ENABLE_PARTICLES=true para ativar).")
+
         whoosh_path: Path | None = None
         sfx_desc: str | None = None
         if len(rendered_scenes) > 1:
@@ -2455,10 +2981,35 @@ def render_short(
 
         music_path = select_background_music(music_dir, payload.musica_mood)
 
-        # Passo 7: Renderizar cada cena individual com Ken Burns suave (upscaling 3x)
+        # Passo 7: Renderizar/normalizar cada cena (Veo vídeo ou imagem com Ken Burns)
         clips_dir = temp_root / "clips"
+        ambient_dir = temp_root / "ambient"
         for item in rendered_scenes:
-            render_scene_clip(item, clips_dir, len(rendered_scenes))
+            if item.is_video_source:
+                render_veo_scene_clip(
+                    item,
+                    clips_dir,
+                    ambient_dir,
+                    len(rendered_scenes),
+                    clip_audio_volume=clip_audio_volume,
+                )
+            else:
+                render_image_scene_clip(
+                    item,
+                    clips_dir,
+                    len(rendered_scenes),
+                    max_zoom=HYBRID_IMAGE_MAX_ZOOM if video_mode else DEFAULT_IMAGE_MAX_ZOOM,
+                    ambient_dir=ambient_dir if video_mode else None,
+                )
+
+        # Montar faixa contínua de áudio ambiente nativo (apenas no Modo Flow/Vídeo)
+        ambient_track_path: Path | None = None
+        if video_mode:
+            ambient_track_path = build_ambient_audio_track(
+                rendered_scenes=rendered_scenes,
+                total_raw_duration=total_raw_duration,
+                output_wav_path=temp_root / "ambient_track.wav",
+            )
 
         # Passo 8: Montagem final cinematográfica
         assemble_final_short(
@@ -2467,12 +3018,15 @@ def render_short(
             subtitles_path=subtitles_path,
             overlay_path=overlay_path,
             overlay_opacity=overlay_opacity,
+            ambient_track_path=ambient_track_path,
             whoosh_path=whoosh_path,
             music_path=music_path,
             output_video_path=output_video,
             total_raw_duration=total_raw_duration,
             speed_factor=speed_factor,
             expected_final_duration=expected_final_duration,
+            enable_color_grade=use_color_grade,
+            video_mode=video_mode,
             work_dir=temp_root,
         )
 
@@ -2492,12 +3046,16 @@ def render_short(
             "musica_mood": payload.musica_mood,
             "duracao_segundos": final_duration,
             "cenas_total": len(payload.cenas),
+            "modo_visual": "flow_video" if video_mode else "pollinations_image",
             "acelerado": speed_factor > 1.0,
             "fator_velocidade": round(speed_factor, 4),
             "tts_provider": narration.provider_used,
             "tts_providers": [narration.provider_used],
             "whisper_model": whisper_model,
-            "pollinations_model": pollinations_model,
+            "pollinations_model": None if video_mode else pollinations_model,
+            "clips_usados": [p.name for p in discovered_clips] if video_mode else None,
+            "clip_audio_volume": clip_audio_volume if video_mode else None,
+            "color_grade_ativo": use_color_grade,
             "overlay_usado": overlay_desc,
             "sfx_usado": sfx_desc,
             "musica_usada": str(music_path) if music_path else None,
@@ -2533,6 +3091,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--test",
         action="store_true",
         help="Modo de teste local: usa sample_payload.json (se --input não for indicado) com logs detalhados.",
+    )
+    parser.add_argument(
+        "--clips-dir",
+        type=Path,
+        default=DEFAULT_CLIPS_DIR,
+        help=(
+            f"Pasta com clips de vídeo Google Flow/Veo (.mp4/.mov/.mkv/.webm) para Modo Vídeo "
+            f"(padrão: {DEFAULT_CLIPS_DIR}). Se não contiver vídeos, usa Pollinations.ai."
+        ),
+    )
+    parser.add_argument(
+        "--particles",
+        action="store_true",
+        help="Ativa o overlay de partículas animadas mesmo no Modo Flow/Vídeo.",
     )
     parser.add_argument(
         "--output",
@@ -2606,27 +3178,44 @@ def main(argv: list[str] | None = None) -> int:
         or DEFAULT_POLLINATIONS_MODEL
     )
 
-    # Avisa no log se POLLINATIONS_MODEL (no .env ou ambiente) estiver a sobrepor o padrão 'flux'
-    if pollinations_model.lower() != DEFAULT_POLLINATIONS_MODEL:
-        env_file_model = (dotenv_map.get("POLLINATIONS_MODEL") or "").strip()
-        source_hint = "no ficheiro .env" if env_file_model == pollinations_model else "nas variáveis de ambiente"
-        LOGGER.warning(
-            "ATENÇÃO: POLLINATIONS_MODEL='%s' (%s) está a sobrepor o modelo padrão '%s'. "
-            "Remove ou altera para '%s' se quiseres máxima consistência visual 3D.",
-            pollinations_model,
-            source_hint,
-            DEFAULT_POLLINATIONS_MODEL,
-            DEFAULT_POLLINATIONS_MODEL,
-        )
+    clip_audio_volume = parse_float_env(
+        "CLIP_AUDIO_VOLUME",
+        DEFAULT_CLIP_AUDIO_VOLUME,
+        min_val=0.0,
+        max_val=1.5,
+    )
+    env_particles = parse_optional_bool_env("ENABLE_PARTICLES")
+    enable_particles: bool | None = True if args.particles else env_particles
+    enable_color_grade: bool | None = parse_optional_bool_env("ENABLE_COLOR_GRADE")
 
     try:
+        video_mode, discovered_clips = discover_local_clips(args.clips_dir)
+
+        if not video_mode and pollinations_model.lower() != DEFAULT_POLLINATIONS_MODEL:
+            env_file_model = (dotenv_map.get("POLLINATIONS_MODEL") or "").strip()
+            source_hint = "no ficheiro .env" if env_file_model == pollinations_model else "nas variáveis de ambiente"
+            LOGGER.warning(
+                "ATENÇÃO: POLLINATIONS_MODEL='%s' (%s) está a sobrepor o modelo padrão '%s'. "
+                "Remove ou altera para '%s' se quiseres máxima consistência visual 3D.",
+                pollinations_model,
+                source_hint,
+                DEFAULT_POLLINATIONS_MODEL,
+                DEFAULT_POLLINATIONS_MODEL,
+            )
+
         tts_provider = resolve_tts_provider(os.environ.get("TTS_PROVIDER"), gemini_api_key)
-        payload = load_payload(input_path=args.input, test_mode=args.test)
+        payload = load_payload(
+            input_path=args.input,
+            test_mode=args.test,
+            require_image_prompt=not video_mode,
+        )
         render_short(
             payload,
             output_video=args.output,
             output_metadata=args.metadata,
             music_dir=args.music_dir,
+            clips_dir=args.clips_dir,
+            local_clips=discovered_clips if video_mode else None,
             overlays_dir=args.overlays_dir,
             sfx_dir=args.sfx_dir,
             tts_provider=tts_provider,
@@ -2640,6 +3229,9 @@ def main(argv: list[str] | None = None) -> int:
             subtitle_font=subtitle_font,
             pollinations_api_key=pollinations_api_key,
             pollinations_model=pollinations_model,
+            clip_audio_volume=clip_audio_volume,
+            enable_particles=enable_particles,
+            enable_color_grade=enable_color_grade,
             cache_dir=None if args.no_cache else DEFAULT_CACHE_DIR,
             overlay_cache_dir=None if args.no_cache else DEFAULT_OVERLAY_CACHE_DIR,
             keep_temp=args.keep_temp,

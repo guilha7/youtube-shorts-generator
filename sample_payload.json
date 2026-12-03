@@ -2,38 +2,71 @@
   "titulo": "Kiko the Fox and the Clever Crow",
   "descricao": "Watch how little fox Kiko outsmarts a cheeky crow to win back his golden berry — with a heartwarming twist! 🦊🐦✨\n\n#Shorts #AnimatedStory #FoxAndTheCrow #3DAnimation #Storytime",
   "musica_mood": "alegre",
+  "ingredientes_episodio": [
+    {
+      "nome": "Kiko_Fox",
+      "descricao": "Cute little orange fox cub with big expressive amber eyes, fluffy white-tipped tail, and a cozy small red scarf, Pixar 3D animated style"
+    },
+    {
+      "nome": "Clever_Crow",
+      "descricao": "Cheeky glossy black crow with bright expressive eyes and iridescent dark-blue feathers, Pixar 3D animated style"
+    },
+    {
+      "nome": "Golden_Berry",
+      "descricao": "Magical glowing golden woodland berry shimmering softly in warm sunlight, Pixar 3D style"
+    },
+    {
+      "nome": "Sunlit_Forest",
+      "descricao": "Lush sunlit mossy woodland clearing with towering ancient oak trees, dappled sunbeams, and wild meadow flowers, Pixar 3D animation"
+    }
+  ],
   "cenas": [
     {
-      "narracao": "One sunny morning, little fox Kiko found a shiny golden berry.",
-      "prompt_imagem": "Pixar 3D animated movie still of a cute little orange fox named Kiko with big expressive amber eyes, fluffy white-tipped tail, and a small red scarf, smiling excitedly as he holds a glowing shiny golden berry in a sunlit green forest clearing, Octane 3D render, rich soft global illumination, shallow depth of field, vertical 9:16 composition, NOT 2D, NOT flat illustration"
+      "narracao": "One sunny morning, little fox Kiko found a magical glowing golden berry in the forest.",
+      "ingredientes_usar": [
+        "Kiko_Fox",
+        "Golden_Berry",
+        "Sunlit_Forest"
+      ],
+      "video_prompt": "Vertical 9:16 Pixar 3D animated movie shot. Slow push-in camera on cute little orange fox Kiko wearing a small red scarf as he happily discovers and lifts a softly glowing golden berry off green forest moss. Warm sunbeams drift through swaying leaves, gentle breeze and soft forest birdsong ambient audio, NOT 2D, NOT flat illustration."
     },
     {
-      "narracao": "Suddenly, a clever black crow swooped down and stole his prize!",
-      "prompt_imagem": "Pixar 3D animated movie still of a cheeky glossy black crow with expressive cartoon eyes swooping dynamically through sunlit forest leaves snatching a glowing golden berry right above surprised cute little orange fox Kiko wearing a small red scarf, dynamic action 3D camera angle, volumetric god rays, Octane 3D render, vertical 9:16 composition, NOT 2D, NOT flat illustration"
+      "narracao": "Suddenly, a cheeky black crow swooped down and snatched his shiny prize onto a high branch!",
+      "ingredientes_usar": [
+        "Kiko_Fox",
+        "Clever_Crow",
+        "Golden_Berry",
+        "Sunlit_Forest"
+      ],
+      "video_prompt": "Vertical 9:16 Pixar 3D animated action shot. Fast swooping tracking camera as a glossy black crow dives down between sunlit oak leaves, snatches the glowing golden berry from surprised little fox Kiko, and lands proudly on a high mossy branch. Crisp wing-flap sounds and rustling foliage, cinematic motion blur, NOT 2D, NOT flat illustration."
     },
     {
-      "narracao": "The crow landed high on a branch, proud of his treasure.",
-      "prompt_imagem": "Pixar 3D animated movie still of a proud glossy black crow perched high on a mossy sunlit oak branch clutching a shiny golden berry in his beak, while cute little orange fox Kiko in a small red scarf looks up from the forest floor below, rich 3D foliage depth, Octane 3D render, vertical 9:16 composition, NOT 2D, NOT flat illustration"
+      "narracao": "Kiko smiled brightly and called up, your glossy feathers look truly royal — can a king also sing?",
+      "ingredientes_usar": [
+        "Kiko_Fox",
+        "Clever_Crow",
+        "Sunlit_Forest"
+      ],
+      "video_prompt": "Vertical 9:16 Pixar 3D animated shot. Smooth low-angle tilt from smiling little fox Kiko tilting his head playfully upward to the flattered black crow puffing out his shiny chest proudly on the sunlit branch above. Warm dappled forest lighting, gentle woodland breeze, NOT 2D, NOT flat illustration."
     },
     {
-      "narracao": "Kiko smiled brightly and shouted, your feathers look truly royal today!",
-      "prompt_imagem": "Pixar 3D animated movie still close-up of cute little orange fox Kiko with big sparkling amber eyes and a small red scarf smiling playfully and calling upward with paws raised in a sunlit woodland, warm dappled sunlight, ultra detailed 3D fur texture, Octane 3D render, vertical 9:16 composition, NOT 2D, NOT flat illustration"
+      "narracao": "Flattered by the praise, the crow opened his beak wide to sing, and the golden berry tumbled down!",
+      "ingredientes_usar": [
+        "Clever_Crow",
+        "Golden_Berry",
+        "Sunlit_Forest"
+      ],
+      "video_prompt": "Vertical 9:16 Pixar 3D animated shot. Close-up on the proud black crow on the oak branch opening his beak wide with a playful caw as the glowing golden berry slips free and falls downward in smooth slow-motion through golden sunbeams toward the forest floor, expressive surprised eyes, NOT 2D, NOT flat illustration."
     },
     {
-      "narracao": "Flattered by the praise, the crow puffed up his glossy chest.",
-      "prompt_imagem": "Pixar 3D animated movie still of a flattered glossy black crow perched on a sunlit tree branch puffing out his shiny iridescent feathers proudly while still holding a golden berry in his beak, cinematic bokeh forest background, ultra detailed 3D feathers, Octane 3D render, vertical 9:16 composition, NOT 2D, NOT flat illustration"
-    },
-    {
-      "narracao": "Then Kiko asked cheerfully, can a king like you also sing?",
-      "prompt_imagem": "Pixar 3D animated movie still of cute little orange fox Kiko wearing a small red scarf tilting his head cheerfully with a clever wink looking up toward a sunlit tree canopy, vibrant sunlit meadow flowers, detailed 3D fur and lighting, Octane 3D render, vertical 9:16 composition, NOT 2D, NOT flat illustration"
-    },
-    {
-      "narracao": "The crow opened his beak wide, and the golden berry fell!",
-      "prompt_imagem": "Pixar 3D animated movie still of a startled glossy black crow on a high branch opening his beak wide to sing as a glowing golden berry tumbles mid-air downward through sparkling sunbeams toward the forest floor, cinematic motion depth, Octane 3D render, vertical 9:16 composition, NOT 2D, NOT flat illustration"
-    },
-    {
-      "narracao": "Kiko caught it laughing, then happily shared half with his friend.",
-      "prompt_imagem": "Pixar 3D animated movie still heartwarming ending of cute little orange fox Kiko in a small red scarf laughing happily on a mossy sunlit log sharing half of a glowing golden berry with a smiling friendly black crow beside him, warm golden hour sunlight, ultra detailed 3D animation, Octane 3D render, vertical 9:16 composition, NOT 2D, NOT flat illustration"
+      "narracao": "Kiko caught it laughing, then happily shared half of the golden berry with his new friend.",
+      "ingredientes_usar": [
+        "Kiko_Fox",
+        "Clever_Crow",
+        "Golden_Berry",
+        "Sunlit_Forest"
+      ],
+      "video_prompt": "Vertical 9:16 Pixar 3D animated heartwarming ending shot. Slow orbiting golden-hour camera as cute little fox Kiko catches the glowing golden berry on a mossy log, laughs joyfully, and gently offers half to the smiling friendly black crow hopping beside him. Soft rustling leaves and warm cinematic sunlight, NOT 2D, NOT flat illustration."
     }
   ]
 }

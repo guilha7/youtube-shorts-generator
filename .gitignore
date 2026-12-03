@@ -9,12 +9,16 @@ env/
 .env.*
 !.env.example
 
-# Generated artifacts
+# Generated artifacts & local Flow/Veo input clips
 output/
 tmp/
 .cache/
+input_clips/*
+!input_clips/.gitkeep
 *.mp4
 *.mkv
+*.mov
+*.webm
 *.ass
 
 # Keep asset folders and optional custom overlays/SFX tracked
